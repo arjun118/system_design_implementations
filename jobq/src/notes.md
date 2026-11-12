@@ -65,3 +65,85 @@ Most production-grade schedulers default to Full Jitter because it yields the lo
 1. **Never fake benchmarks with backdoors**: Never inject direct SQL updates (`UPDATE run_at = now()`) inside benchmark loops to artificially bypass real delays.
 2. **Exercise real system end-to-end**: Use the real SDK `Worker` pool with realistic concurrency.
 3. **Measure actual throughput**: Pre-submit jobs, run workers through HTTP `/claim`, `/nack`, reschedule, and `/ack`, and measure wall time until all completed.
+
+# locks
+
+```
+## explicit locking
+
+### table lvl locks
+
+### page-level locks
+
+### deadlocks
+```
+
+## advisory lock (which we need) -- https://www.postgresql.org/docs/current/explicit-locking.html
+
+1. by pg - for creating locks that have application -defined meanings
+2. system doesnot enforce their use -it is upto the application to use them correctly
+
+> two ways to acquire a advisory lock
+
+### session level
+
+1. once acquired held unitl explicty released or the sesion ends
+2. do not honor transaction semantics - a lock acquired during a tx that is later rolled back will still be held following the rollback, and likewise an unlock is effective even if the calling tx fails later
+3. can be acquired multiple time by its owning process
+4. for each completed lock req there msust be corresponding unlock request before the lock is actuall y released
+
+### transaction level
+
+1.  behave more like regular lock req
+2.  automatically released at the end of the transactin
+3.  no explicit unlock op
+4.  more convenient
+
+> Both advisory locks and regular locks are stored in a shared memory pool whose size is defined by the configuration variables max_locks_per_transaction and max_connections. Care must be taken not to exhaust this memory or the server will be unable to grant any locks at all. This imposes an upper limit on the number of advisory locks grantable by the server, typically in the tens to hundreds of thousands depending on how the server is configured.
+
+## how to use
+
+1. need applicaiton defined resource - which can be identified either by a single 64 bit key value or 2 32 bit key values
+
+### session level
+
+1. pg_advisory_lock : exclusive, waiting if necessary
+2. pg_advisory_lock_shared: shared , waiting if necessary
+3. pg_advisory_unlock: release a prev acquired lock, ret true if release is successful,If the lock was not held, false is returned, and in addition, an SQL warning will be reported by the server.
+4. pg_try_advisory_lock: exclusive if avbl, either obtain the lock immedaitely and ret true or ret false without waiting if the lock cannot be acq imm
+
+### transaction level
+
+1. pg_advisory_xact_lock: exclusive, waiting if necesary
+2. pg_advisory_xact_lock_shared: shared, waiting if necessary
+3. pg_try_advisory_xact_lock: exclusive if avbl, either obtain the lock immedaitely and ret true or ret false without waiting if the lock cannot be acq imm
+
+# implement queue level ratelimiting - claim rate limiter
+
+Yes. This is an API admission limiter. It counts claim requests over time. Concurrency limits count active leases; depth limits count pending jobs. Apply the rate limit in the HTTP handler before calling storage.
+
+For a queue limit of 10 requests/second, a token bucket is a practical choice. Set its refill rate to 10 tokens/second and choose a burst capacity. A burst of 10 allows 10 requests at once, then refills at 10/second. If you mean “never more than 10 in any rolling one-second window,” use a sliding-window limiter instead.
+
+In the claim handler, the flow becomes:
+
+decode and validate request
+check rate limit for requested queues
+if denied: return 429 and Retry-After
+otherwise: call ClaimPendingJob
+
+Your claim request can list several queues. Define whether one request consumes a token for each listed queue. That’s the clearest meaning of “per-queue” limiting. Check all those buckets atomically; if any is over limit, reject before calling storage.
+
+For one API server, an in-memory limiter can enforce this before PostgreSQL. For multiple API server replicas, separate in-memory limiters each allow 10 requests/second, so the combined limit becomes higher. To enforce 10/second globally, use a shared limiter such as Redis or an API gateway before PostgreSQL.
+
+Add rate and burst settings to each queue’s policy. A denied request gets 429; no claim or database query runs. Retry-After tells the client when to retry.
+
+# priority aging
+
+    -- After: priority aging (prevents starvation)
+    ORDER BY (priority + EXTRACT(EPOCH FROM (NOW() - created_at)) * 0.1) DESC
+
+    // 2. Low-pri eventually runs under continuous high-pri load within 30s  - write a  test for this after implementation
+
+# // // 7. Claim rate limit: Set 10 claims/sec per queue -> rapid claims -> some get 429
+
+implement queue ratelimiting and add tests

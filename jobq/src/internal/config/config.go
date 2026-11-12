@@ -1,6 +1,9 @@
 package config
 
 import (
+	"encoding/json"
+	"os"
+
 	"github.com/rs/zerolog"
 )
 
@@ -9,6 +12,11 @@ type DBConfig struct {
 	MaxOpenConn int
 	MaxIdleConn int
 	MaxIdleTime string
+}
+
+type QueuePolicy struct {
+	MaxConcurrency int //max active leases, 0 = unlimited
+	MaxDepth       int // max pending jobs before 429 -> 0= unlim
 }
 
 type Config struct {
@@ -20,6 +28,10 @@ type Config struct {
 	BaseDelaySeconds        int
 	MaxDelaySeconds         int
 	GlobalMaxAttempts       int
+	QueuePolicies           map[string]QueuePolicy
+	DefaultQueuePolicy      QueuePolicy
+	MaxPayloadBytes         int64
+	MaxJobRequestBytes      int64
 }
 
 func Load(logger zerolog.Logger) *Config {
@@ -73,6 +85,21 @@ func Load(logger zerolog.Logger) *Config {
 			Msg("max_delay_seconds must exceed base_delay_seconds, auto-adjusted")
 	}
 
+	queuePolicies := make(map[string]QueuePolicy)
+	if rawJSON := os.Getenv("QUEUE_POLICIES"); rawJSON != "" {
+		if err := json.Unmarshal([]byte(rawJSON), &queuePolicies); err != nil {
+			logger.Warn().Err(err).Str("raw", rawJSON).Msg("failed to parse QUEUE_POLICIES json")
+		}
+	}
+
+	maxJobRequestBytes := getEnvInt64("MAX_JOB_REQUEST_BYTES", 5)
+
+	maxPayloadBytes := getEnvInt64("MAX_PAYLOAD_BYTES", 3)
+
+	if maxPayloadBytes >= maxJobRequestBytes {
+		maxPayloadBytes = int64(maxJobRequestBytes / 2)
+	}
+
 	return &Config{
 		DB: DBConfig{
 			DatabaseURL: getEnv("DATABASE_URL", "postgres://jobq:durable@postgres:5432/jobq?sslmode=disable"),
@@ -87,5 +114,21 @@ func Load(logger zerolog.Logger) *Config {
 		BaseDelaySeconds:        baseDelaySeconds,
 		MaxDelaySeconds:         maxDelaySeconds,
 		GlobalMaxAttempts:       globalMaxAttempts,
+		QueuePolicies:           queuePolicies,
+		DefaultQueuePolicy: QueuePolicy{
+			MaxConcurrency: 0,
+			MaxDepth:       0,
+		},
+		MaxPayloadBytes:    maxPayloadBytes,
+		MaxJobRequestBytes: maxJobRequestBytes,
 	}
+}
+
+func (c *Config) GetQueuePolicy(queueName string) QueuePolicy {
+	if c.QueuePolicies != nil {
+		if policy, ok := c.QueuePolicies[queueName]; ok {
+			return policy
+		}
+	}
+	return c.DefaultQueuePolicy
 }

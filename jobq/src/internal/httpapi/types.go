@@ -2,12 +2,21 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
 	"arjun118.github.io/jobq/internal/config"
 	"arjun118.github.io/jobq/internal/validator"
 	"github.com/google/uuid"
+)
+
+const (
+	_  = iota             // ignore first value (0)
+	KB = 1 << (10 * iota) // 1 << 10 = 1024
+	MB                    // 1 << 20 = 1,048,576
+	GB                    // 1 << 30 = 1,073,741,824
+	TB                    // 1 << 40 = 1,099,511,627,776
 )
 
 type ClaimJobRequest struct {
@@ -72,9 +81,11 @@ func (r SubmitJobRequest) Validate(v *validator.Validator, cfg *config.Config) {
 	if r.Queue != "" {
 		v.Check(validator.IsValidQueueName(r.Queue), "queue", "queue name must only contain alphanumeric characters,hyphens, or underscores")
 	}
+	v.Check(len((r.Payload)) <= int(cfg.MaxPayloadBytes), "payload", fmt.Sprintf("must not exceed %d bytes", cfg.MaxPayloadBytes))
 	v.Check(r.JobType != "", "job_type", "job type cannot be empty")
 	payloadStr := strings.TrimSpace(string(r.Payload))
 	v.Check(payloadStr != "" && payloadStr != "null", "payload", "payload cannot be empty or null")
+
 	v.Check(json.Valid(r.Payload), "payload", "payload must be valid JSON")
 	v.Check(strings.HasPrefix(payloadStr, "{") && strings.HasSuffix(payloadStr, "}"), "payload", "payload must be a JSON object")
 }

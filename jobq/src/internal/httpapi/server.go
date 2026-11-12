@@ -16,11 +16,11 @@ type Server struct {
 	config *config.Config
 }
 
-func NewServer(logger zerolog.Logger, store *storage.Store) *Server {
+func NewServer(logger zerolog.Logger, store *storage.Store, cfg *config.Config) *Server {
 	s := &Server{
 		logger: logger,
 		store:  store,
-		config: config.Load(logger),
+		config: cfg,
 	}
 	s.setupRoutes()
 	return s

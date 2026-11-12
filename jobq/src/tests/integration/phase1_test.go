@@ -49,7 +49,7 @@ func newTestServer(t testing.TB) *testServer {
 	require.NoError(t, err, "failed to connect to test postgres")
 
 	logger := zerolog.Nop()
-	server := httpapi.NewServer(logger, store)
+	server := httpapi.NewServer(logger, store, cfg)
 
 	ts := httptest.NewServer(server)
 	t.Cleanup(func() {

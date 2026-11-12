@@ -163,7 +163,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		job, err := w.client.Claim(ctx, w.config.Queues, w.ID(), int(w.config.LeaseDuration.Seconds()))
 		if err != nil {
 			<-slots
-			if errors.Is(err, ErrNoJobAvailable) {
+			if errors.Is(err, ErrNoJobAvailable) || errors.Is(err, ErrQueueAtLimit) {
 				if !w.wait(ctx, w.config.PollInterval) {
 					return ctx.Err()
 				}

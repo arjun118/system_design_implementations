@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 
 func (s *Server) SubmitJob(w http.ResponseWriter, r *http.Request) {
 	var input SubmitJobRequest
+	r.Body = http.MaxBytesReader(w, r.Body, s.config.MaxJobRequestBytes)
 	if !s.readJSONAndValidate(w, r, s.config, &input) {
 		return
 	}
@@ -29,8 +31,17 @@ func (s *Server) SubmitJob(w http.ResponseWriter, r *http.Request) {
 	}
 	err := s.store.CreateJob(r.Context(), jobDetails)
 	if err != nil {
-		s.serverErrorResponse(w, r, err)
-		return
+		switch {
+		case errors.Is(err, storage.ErrQueueDepthExceeded):
+			s.errorResponse(w, r, http.StatusTooManyRequests, err.Error())
+			return
+		case errors.Is(err, storage.ErrQueueLockTimeout):
+			s.errorResponse(w, r, http.StatusServiceUnavailable, err.Error())
+			return
+		default:
+			s.serverErrorResponse(w, r, err)
+			return
+		}
 	}
 	resp := AcceptJobResponse{
 		ID: jobDetails.ID,

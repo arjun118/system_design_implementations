@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"maps"
 	"net/http"
 
@@ -23,17 +25,34 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, data any, headers 
 }
 
 func (s *Server) readJSONAndValidate(w http.ResponseWriter, r *http.Request, cfg *config.Config, dst validator.Validatable) bool {
-	err := json.NewDecoder(r.Body).Decode(dst)
+	defer r.Body.Close()
+	decoder := json.NewDecoder(r.Body)
+	err := decoder.Decode(dst)
+	if err == nil {
+		var extra json.RawMessage
+		if trailingErr := decoder.Decode(&extra); trailingErr != io.EOF {
+			if trailingErr == nil {
+				err = errors.New("request must contain one JSON value")
+			} else {
+				err = trailingErr
+			}
+		}
+	}
 	if err != nil {
-		s.badRequestResponse(w, r, err)
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			s.errorResponse(w, r, http.StatusRequestEntityTooLarge, "request body too large")
+		} else {
+			s.badRequestResponse(w, r, err)
+		}
 		return false
 	}
-	defer r.Body.Close()
 	v := validator.New()
 	dst.Validate(v, cfg)
 	if !v.Valid() {
 		s.failedValidationResponse(w, r, v.Errors)
 		return false
 	}
+
 	return true
 }

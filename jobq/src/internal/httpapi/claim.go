@@ -20,6 +20,9 @@ func (s *Server) Claim(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, storage.ErrNoJobAvailable):
 			w.WriteHeader(http.StatusNoContent)
 			return
+		case errors.Is(err, storage.ErrQueueAtLimit):
+			w.WriteHeader(http.StatusNoContent)
+			return
 		default:
 			s.serverErrorResponse(w, r, fmt.Errorf("error claiming a pending job: %w", err))
 			return

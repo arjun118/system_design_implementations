@@ -45,7 +45,15 @@ func (c *Client) SubmitJob(ctx context.Context, req SubmitJobRequest) (uuid.UUID
 
 	}
 	defer httpResp.Body.Close()
-	if httpResp.StatusCode != http.StatusCreated {
+	switch httpResp.StatusCode {
+	case http.StatusCreated:
+	case http.StatusTooManyRequests:
+		return uuid.Nil, ErrQueueDepthExceeded
+	case http.StatusRequestEntityTooLarge:
+		return uuid.Nil, ErrPayloadSizeExceeded
+	case http.StatusServiceUnavailable:
+		return uuid.Nil, ErrQueueLockTimeout
+	default:
 		return uuid.Nil, fmt.Errorf("unexpected status code: %d", httpResp.StatusCode)
 	}
 	var jobCreationResponse AcceptJobResponse
@@ -124,8 +132,10 @@ func (c *Client) Claim(ctx context.Context, queues []string, workerID string, le
 	}
 	defer httpResp.Body.Close()
 	switch httpResp.StatusCode {
-	case http.StatusNoContent:
+	case http.StatusNoContent, http.StatusTooManyRequests:
 		return nil, ErrNoJobAvailable
+	// case http.StatusTooManyRequests:
+	// 	return nil, ErrQueueAtLimit
 	case http.StatusOK:
 		var job Job
 		if err := json.NewDecoder(httpResp.Body).Decode(&job); err != nil {
