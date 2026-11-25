@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,7 +13,10 @@ import (
 	"arjun118.github.io/jobq/internal/httpapi"
 	"arjun118.github.io/jobq/internal/leaser"
 	"arjun118.github.io/jobq/internal/logger"
+	"arjun118.github.io/jobq/internal/prom"
 	"arjun118.github.io/jobq/internal/storage"
+
+	_ "net/http/pprof"
 )
 
 func main() {
@@ -22,14 +24,17 @@ func main() {
 	appCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	promReg := prom.NewRegistry()
+	promMetrics := prom.NewMetrics(promReg)
 	appLogger := logger.New(os.Stdout)
 	cfg := config.Load(appLogger)
-	store, err := storage.NewStore(cfg)
+	store, err := storage.NewStore(cfg, promMetrics)
 	if err != nil {
 		appLogger.Fatal().Err(err).Msg("failed to initiate db pool")
 	}
+	promReg.MustRegister(prom.NewCustomCollector(store.Pool(), 2*time.Second))
 	reaperLogger := appLogger.With().Str("component", "reaper").Logger()
-	reaper := leaser.NewReaper(store, time.Duration(cfg.ReaperPollDuration)*time.Second, reaperLogger)
+	reaper := leaser.NewReaper(store, time.Duration(cfg.ReaperPollDuration)*time.Second, reaperLogger, promMetrics)
 
 	reaperDone := make(chan struct{})
 	go func() {
@@ -37,9 +42,9 @@ func main() {
 		reaper.Start(appCtx)
 	}()
 
-	server := httpapi.NewServer(appLogger, store, cfg)
-	httpServer := http.Server{Addr: "1:8080", Handler: server}
-	fmt.Println("starting server...")
+	server := httpapi.NewServer(appLogger, store, cfg, promMetrics, promReg)
+	httpServer := http.Server{Addr: ":8080", Handler: server}
+	appLogger.Info().Msg("starting server...")
 
 	serverErr := make(chan error, 1)
 
@@ -49,6 +54,18 @@ func main() {
 			serverErr <- err
 		}
 	}()
+
+	//start profile server
+	pprofHttpServer := http.Server{Addr: ":6060", Handler: http.DefaultServeMux}
+	pprofActivated := os.Getenv("PPROF_SERVER")
+	if pprofActivated == "1" {
+		go func() {
+			appLogger.Info().Msg("Starting profile server on localhost:6060")
+			if err := pprofHttpServer.ListenAndServe(); err != nil {
+				appLogger.Error().Err(err).Msg("Profile server error")
+			}
+		}()
+	}
 	select {
 	case <-appCtx.Done():
 		appLogger.Info().Msg("shutdown signal received")
@@ -65,6 +82,7 @@ func main() {
 			appLogger.Error().Err(closeErr).Msg("http server force-close error")
 		}
 	}
+	_ = pprofHttpServer.Shutdown(shutdownCtx)
 	// shutdown reaper
 	<-reaperDone
 	appLogger.Info().Msg("lease reaper shutdown")

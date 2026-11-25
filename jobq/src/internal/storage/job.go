@@ -39,6 +39,7 @@ func (s *Store) CreateJob(ctx context.Context, jobDetails *Job) error {
 		if err != nil {
 			return fmt.Errorf("create job: %w", err)
 		}
+		s.metrics.JobsSubmittedTotal.WithLabelValues(jobDetails.Queue, jobDetails.JobType).Inc()
 		return nil
 	}
 
@@ -92,6 +93,8 @@ func (s *Store) CreateJob(ctx context.Context, jobDetails *Job) error {
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit job submission: %w", err)
 	}
+	// inc total jobs submitted - labels: queue and job_type
+	s.metrics.JobsSubmittedTotal.WithLabelValues(jobDetails.Queue, jobDetails.JobType).Inc()
 	return nil
 }
 
@@ -129,64 +132,73 @@ func (s *Store) MarkComplete(ctx context.Context, jobID uuid.UUID, leaseToken in
 		set status='completed',
 		lease_until = NULL,
 		updated_at = now()
-	where id=$1 and status = 'running' and lease_token=$2;
+	where id=$1 and status = 'running' and lease_token=$2
+	  and lease_until > clock_timestamp()
+	RETURNING queue, job_type;
 	`
+	var queue, jobType string
 	args := []any{jobID, leaseToken}
-	result, err := s.pool.Exec(ctx, query, args...)
+	err := s.pool.QueryRow(ctx, query, args...).Scan(&queue, &jobType)
 	if err != nil {
-		return fmt.Errorf("failed to mark job complete, %w", err)
-	}
-	if result.RowsAffected() == 0 {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("failed to mark job complete: %w", err)
+		}
+
 		var currentToken int
 		var status string
-		err := s.pool.QueryRow(ctx, "SELECT lease_token, status FROM jobs WHERE id = $1", jobID).
-			Scan(&currentToken, &status)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrJobNotFound
-			}
-			return err
+		checkErr := s.pool.QueryRow(
+			ctx,
+			"SELECT lease_token, status FROM jobs WHERE id = $1",
+			jobID,
+		).Scan(&currentToken, &status)
+
+		if errors.Is(checkErr, pgx.ErrNoRows) {
+			return ErrJobNotFound
 		}
-		// s.logger.Warn().
-		// 	Str("job_id", jobID.String()).
-		// 	Int("received_token", leaseToken).
-		// 	Int("current_token", currentToken).
-		// 	Str("current_status", status).
-		// 	Msg("rejected stale acknowledgment")
+		if checkErr != nil {
+			return fmt.Errorf("check job after completion missed: %w", checkErr)
+		}
+
+		if currentToken != leaseToken || status != "running" {
+			return ErrStaleLeaseToken
+		}
 		return ErrStaleLeaseToken
 	}
-
+	s.metrics.JobsCompletedTotal.WithLabelValues(queue, jobType).Inc()
 	return nil
 }
 
 func (s *Store) MarkFailure(ctx context.Context, jobID uuid.UUID, leaseToken int, errMsg string, permanent bool) error {
-	// 1. Authoritative check: fetch current attempts and verify lease_token + status
 	var attempts, maxAttempts int
 	checkQuery := `
 		SELECT attempts, max_attempts
 		FROM jobs
-		WHERE id = $1 AND lease_token = $2 AND status = 'running';
+		WHERE id = $1 AND lease_token = $2 AND status = 'running'
+		  AND lease_until > clock_timestamp();
 	`
 	err := s.pool.QueryRow(ctx, checkQuery, jobID, leaseToken).Scan(&attempts, &maxAttempts)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			var currentToken int
-			var status string
-			err := s.pool.QueryRow(ctx, "SELECT lease_token, status FROM jobs WHERE id = $1", jobID).
-				Scan(&currentToken, &status)
-			if err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return ErrJobNotFound
-				}
-				return err
-			}
-			return ErrStaleLeaseToken
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("failed to query job attempts: %w", err)
 		}
-		return fmt.Errorf("failed to query job attempts: %w", err)
+
+		var currentToken int
+		var status string
+		checkErr := s.pool.QueryRow(ctx,
+			"SELECT lease_token, status FROM jobs WHERE id = $1", jobID,
+		).Scan(&currentToken, &status)
+		if errors.Is(checkErr, pgx.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		if checkErr != nil {
+			return fmt.Errorf("check job after failure read missed: %w", checkErr)
+		}
+		return ErrStaleLeaseToken
 	}
 
-	// 2. Decide next state in Go
-	if permanent || attempts >= maxAttempts {
+	markDead := permanent || attempts >= maxAttempts
+	if markDead {
+		var queue, jobType string
 		updateQuery := `
 			UPDATE jobs
 			SET status = 'dead',
@@ -194,22 +206,25 @@ func (s *Store) MarkFailure(ctx context.Context, jobID uuid.UUID, leaseToken int
 			    lease_owner = NULL,
 			    lease_until = NULL,
 			    updated_at = now()
-			WHERE id = $1 AND lease_token = $3 AND status = 'running';
+			WHERE id = $1 AND lease_token = $3 AND status = 'running'
+			  AND lease_until > clock_timestamp()
+			RETURNING queue, job_type;
 		`
-		result, err := s.pool.Exec(ctx, updateQuery, jobID, errMsg, leaseToken)
+		err := s.pool.QueryRow(ctx, updateQuery, jobID, errMsg, leaseToken).Scan(&queue, &jobType)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrStaleLeaseToken
+		}
 		if err != nil {
 			return fmt.Errorf("failed to mark job dead: %w", err)
 		}
-		if result.RowsAffected() == 0 {
-			return ErrStaleLeaseToken
-		}
+		s.metrics.JobsFailedTotal.WithLabelValues(queue, jobType).Inc()
+		s.metrics.JobsDeadLetteredTotal.WithLabelValues(queue, jobType).Inc()
 		return nil
 	}
 
-	// 3. Compute exponential backoff with full jitter in Go
 	delay := scheduler.ComputeBackoff(attempts, 0, 0, s.config)
 
-	// 4. Update status back to pending with calculated delay
+	var queue, jobType string
 	updateQuery := `
 		UPDATE jobs
 		SET status = 'pending',
@@ -218,16 +233,36 @@ func (s *Store) MarkFailure(ctx context.Context, jobID uuid.UUID, leaseToken int
 		    lease_owner = NULL,
 		    lease_until = NULL,
 		    updated_at = now()
-		WHERE id = $1 AND lease_token = $4 AND status = 'running';
+		WHERE id = $1 AND lease_token = $4 AND status = 'running'
+		  AND lease_until > clock_timestamp()
+		RETURNING queue, job_type;
 	`
-	result, err := s.pool.Exec(ctx, updateQuery, jobID, delay.Seconds(), errMsg, leaseToken)
+	err = s.pool.QueryRow(ctx, updateQuery, jobID, delay.Seconds(), errMsg, leaseToken).Scan(&queue, &jobType)
 	if err != nil {
-		return fmt.Errorf("failed to reschedule failed job: %w", err)
-	}
-	if result.RowsAffected() == 0 {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("failed to reschedule failed job: %w", err)
+		}
+		var currentToken int
+		var status string
+		checkErr := s.pool.QueryRow(
+			ctx,
+			"SELECT lease_token, status FROM jobs WHERE id = $1",
+			jobID,
+		).Scan(&currentToken, &status)
+
+		if errors.Is(checkErr, pgx.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		if checkErr != nil {
+			return fmt.Errorf("check job after failure missed: %w", checkErr)
+		}
+
+		if currentToken != leaseToken || status != "running" {
+			return ErrStaleLeaseToken
+		}
 		return ErrStaleLeaseToken
 	}
-
+	s.metrics.JobsFailedTotal.WithLabelValues(queue, jobType).Inc()
 	return nil
 }
 
@@ -406,46 +441,71 @@ func (s *Store) claimFromLimitedQueue(ctx context.Context, queue, workerID strin
 	return job, result.Outcome, nil
 }
 
-func (s *Store) MarkDead(ctx context.Context, jobID uuid.UUID) error {
-	query := `
-	update jobs
-	set status='dead'
-	where id=$1;
-	`
-	args := []any{jobID}
-	result, err := s.pool.Exec(ctx, query, args...)
-	if err != nil {
-		return fmt.Errorf("failed to mark job dead, %w", err)
-	}
-	if result.RowsAffected() == 0 {
-		return fmt.Errorf("statue mismatch, no job found to mark dead, %w", err)
-	}
-	return nil
-}
+// func (s *Store) MarkDead(ctx context.Context, jobID uuid.UUID) error {
+// 	query := `
+// 	update jobs
+// 	set status='dead'
+// 	where id=$1;
+// 	`
+// 	args := []any{jobID}
+// 	result, err := s.pool.Exec(ctx, query, args...)
+// 	if err != nil {
+// 		return fmt.Errorf("failed to mark job dead, %w", err)
+// 	}
+// 	if result.RowsAffected() == 0 {
+// 		return fmt.Errorf("statue mismatch, no job found to mark dead, %w", err)
+// 	}
+// 	return nil
+// }
 
 func (s *Store) ReapExpiredLeases(ctx context.Context) (int64, error) {
 	query := `
-		update jobs set
-			status = 'pending',
-			lease_owner=NULL,
-			lease_until=NULL,
-			updated_at=now()
-		where status = 'running'
-		and lease_until < now();
+	WITH reclaimed AS (
+		UPDATE jobs
+		SET status = 'pending',
+			lease_owner = NULL,
+			lease_until = NULL,
+			updated_at = now()
+		WHERE status = 'running'
+		AND lease_until < now()
+		RETURNING queue
+	)
+	SELECT queue, COUNT(*) as reclaimed_count
+	FROM reclaimed
+	GROUP BY queue;
 	`
-	rows, err := s.pool.Exec(ctx, query)
+	rows, err := s.pool.Query(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("failed to reap expired leases, %w", err)
 	}
-	return rows.RowsAffected(), nil
+	// queue and reclaimed jobs count
+	reclaimedJobs := make(map[string]int64)
+	for rows.Next() {
+		var queue string
+		var jobsReclaimed int64
+		if err := rows.Scan(&queue, &jobsReclaimed); err != nil {
+			return 0, fmt.Errorf("scan reclaimed lease count: %w", err)
+		}
+		reclaimedJobs[queue] = jobsReclaimed
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("read reclaimed lease counts: %w", err)
+	}
+	var total int64
+	for queue, count := range reclaimedJobs {
+		s.metrics.LeaseReclaimsTotal.WithLabelValues(queue).Add(float64(count))
+		total += count
+	}
+	return total, nil
 }
 
 func (s *Store) ExtendLease(ctx context.Context, jobId uuid.UUID, leaseToken int, leaseDurationSeconds int, workerId string) error {
 	query := `
 	update jobs
-	set lease_until = now() + ($3 * INTERVAL '1 second'),
+	set lease_until = clock_timestamp() + ($3 * INTERVAL '1 second'),
 		updated_at= now()
-	where id = $1 and status = 'running' and lease_token = $2 and lease_owner = $4;
+	where id = $1 and status = 'running' and lease_token = $2 and lease_owner = $4
+	  and lease_until > clock_timestamp();
 	`
 	args := []any{jobId, leaseToken, leaseDurationSeconds, workerId}
 	rows, err := s.pool.Exec(ctx, query, args...)

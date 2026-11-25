@@ -1,3 +1,5 @@
+name:
+  jobq
 services:
   postgres:
     image: postgres:16-alpine
@@ -36,8 +38,12 @@ services:
     build:
       context: .
     command: ["./api"]
+    ports:
+      - "8080:8080"
     environment:
       DATABASE_URL: ${DATABASE_URL}
+      MAX_PAYLOAD_BYTES: "1024"
+      MAX_JOB_REQUEST_BYTES: "2048"
     container_name: jobq-server
     depends_on:
       migrate:
@@ -45,5 +51,41 @@ services:
       postgres:
         condition: service_healthy
 
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:nightly
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    # depends_on:
+      # - server
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  prometheus:
+    image: prom/prometheus
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - otel-collector
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      -  grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:
+  grafana_data:

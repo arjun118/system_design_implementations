@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"arjun118.github.io/jobq/internal/prom"
 	"arjun118.github.io/jobq/internal/storage"
 	"github.com/rs/zerolog"
 )
@@ -12,9 +13,10 @@ type Reaper struct {
 	store    *storage.Store
 	interval time.Duration
 	logger   zerolog.Logger
+	metris   *prom.Metrics
 }
 
-func NewReaper(store *storage.Store, interval time.Duration, logger zerolog.Logger) *Reaper {
+func NewReaper(store *storage.Store, interval time.Duration, logger zerolog.Logger, metrics *prom.Metrics) *Reaper {
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
@@ -22,6 +24,7 @@ func NewReaper(store *storage.Store, interval time.Duration, logger zerolog.Logg
 		store:    store,
 		interval: interval,
 		logger:   logger,
+		metris:   metrics,
 	}
 }
 

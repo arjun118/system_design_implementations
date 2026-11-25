@@ -3,9 +3,11 @@ package httpapi
 import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-func (s *Server) setupRoutes() {
+func (s *Server) setupRoutes(registry *prometheus.Registry) {
 	r := chi.NewRouter()
 
 	// global middleware
@@ -31,5 +33,7 @@ func (s *Server) setupRoutes() {
 	// dead-letter endpoints
 	r.Post("/v1/jobs/{id}/retry", s.RetryDeadJob)
 	r.Get("/v1/queues/{name}/dead-letters", s.GetDeadLetteredJobs)
+
+	r.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{}))
 	s.router = r
 }

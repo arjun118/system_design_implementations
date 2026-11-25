@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: JobQ
+    orgId: 1
+    folder: JobQ
+    type: file
+    disableDeletion: true
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards

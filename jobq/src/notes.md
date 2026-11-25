@@ -147,3 +147,19 @@ Add rate and burst settings to each queue’s policy. A denied request gets 429;
 # // // 7. Claim rate limit: Set 10 claims/sec per queue -> rapid claims -> some get 429
 
 implement queue ratelimiting and add tests
+
+## prom notes
+
+- Submitted: increment after CreateJob inserts successfully. - done
+- Completed: increment after MarkComplete updates successfully. - done
+- Failed: define this as a failed attempt. Increment after MarkFailure successfully retries or dead-letters the job. - done
+- Dead-lettered: increment only when MarkFailure moves the job to dead. - done
+- Lease reclaims: record after the reaper successfully reclaims jobs. For queue labels, return reclaim counts grouped by queue, or record them inside the store. The reaper doesn’t also need to record the same event. - done
+- Queue depth: don’t just increment on submit and decrement on claim. Other transitions change pending depth too: retry, cancel, lease reclaim, and dead-letter retry. Prefer a custom collector that queries counts grouped by queue and status during scrape. - done as custom metric
+- Active leases: don’t change this gauge on heartbeat; heartbeat extends a lease but doesn’t add one. Since leases expire with time, query running jobs with unexpired leases during scrape. - done as custom metric
+
+For job duration, define what you mean. If it means execution time per attempt, set a started_at timestamp when claiming, leave it unchanged on heartbeat, and observe now - started_at on ack or nack. updated_at won’t work because heartbeat changes it.
+
+For queue wait, observe on successful claim. Choose whether it means time since submission (created_at) or time since the job became runnable (run_at). The latter excludes intentional scheduling delay.
+
+A metric by queue and job type is useful for successful claims: it shows which workloads workers are processing. Give it a separate name, such as jobq_jobs_claimed_total{queue,job_type}. Keep jobq_claims_total{queue,result} for per-queue claim attempts, including empty results. A multi-queue request may attempt several queues, so define whether that counter counts per queue attempt or per API request.
