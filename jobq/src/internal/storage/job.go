@@ -99,7 +99,7 @@ func (s *Store) CreateJob(ctx context.Context, jobDetails *Job) error {
 }
 
 func (s *Store) CancelJob(jobId string) error {
-	//
+	//not yet implemented
 	panic("random")
 }
 
@@ -352,27 +352,20 @@ func (s *Store) claimFromUnlimitedQueue(ctx context.Context, queue, workerID str
 
 func (s *Store) claimFromLimitedQueue(ctx context.Context, queue, workerID string, leaseDuration, maxConcurrency int) (*Job, string, error) {
 	query := `
-		WITH queue_lock AS MATERIALIZED (
-			SELECT pg_try_advisory_xact_lock($1) AS acquired
-		),
-		running_count AS (
+		WITH running_count AS MATERIALIZED (
 			SELECT COUNT(*) AS active
 			FROM jobs j
-			CROSS JOIN queue_lock l
-			WHERE l.acquired
-			  AND j.queue = $2
+			WHERE j.queue = $1
 			  AND j.status = 'running'
-			  AND j.lease_until > now()
+			  AND j.lease_until > statement_timestamp()
 		),
-		eligible_pending AS (
+		eligible_pending AS MATERIALIZED (
 			SELECT EXISTS (
 				SELECT 1
 				FROM jobs j
-				CROSS JOIN queue_lock l
-				WHERE l.acquired
-				  AND j.queue = $2
+				WHERE j.queue = $1
 				  AND j.status = 'pending'
-				  AND j.run_at <= now()
+				  AND j.run_at <= statement_timestamp()
 				  AND j.attempts < j.max_attempts
 			) AS has_job
 		),
@@ -380,12 +373,10 @@ func (s *Store) claimFromLimitedQueue(ctx context.Context, queue, workerID strin
 			SELECT j.id
 			FROM jobs j
 			CROSS JOIN running_count r
-			CROSS JOIN queue_lock l
-			WHERE l.acquired
-			  AND r.active < $3
-			  AND j.queue = $2
+			WHERE r.active < $2
+			  AND j.queue = $1
 			  AND j.status = 'pending'
-			  AND j.run_at <= now()
+			  AND j.run_at <= statement_timestamp()
 			  AND j.attempts < j.max_attempts
 			ORDER BY j.priority DESC, j.created_at ASC
 			FOR UPDATE OF j SKIP LOCKED
@@ -394,11 +385,11 @@ func (s *Store) claimFromLimitedQueue(ctx context.Context, queue, workerID strin
 		claimed AS (
 			UPDATE jobs j
 			SET status = 'running',
-			    lease_owner = $4,
-			    lease_until = now() + ($5 * INTERVAL '1 second'),
+			    lease_owner = $3,
+			    lease_until = statement_timestamp() + ($4 * INTERVAL '1 second'),
 			    attempts = j.attempts + 1,
 			    lease_token = j.lease_token + 1,
-			    updated_at = now()
+			    updated_at = statement_timestamp()
 			FROM claimable c
 			WHERE j.id = c.id
 			RETURNING j.id, j.queue, j.job_type, j.payload, j.status,
@@ -408,8 +399,7 @@ func (s *Store) claimFromLimitedQueue(ctx context.Context, queue, workerID strin
 		)
 		SELECT
 			CASE
-				WHEN NOT l.acquired THEN 'lock_busy'
-				WHEN r.active >= $3 AND e.has_job THEN 'at_limit'
+				WHEN r.active >= $2 AND e.has_job THEN 'at_limit'
 				WHEN c.id IS NOT NULL THEN 'claimed'
 				ELSE 'empty'
 			END AS outcome,
@@ -417,19 +407,32 @@ func (s *Store) claimFromLimitedQueue(ctx context.Context, queue, workerID strin
 			c.priority, c.attempts, c.max_attempts,
 			c.lease_owner, c.lease_until, c.lease_token, c.last_error,
 			c.run_at, c.created_at, c.updated_at
-		FROM queue_lock l
-		CROSS JOIN running_count r
+		FROM running_count r
 		CROSS JOIN eligible_pending e
 		LEFT JOIN claimed c ON true
 	`
-	lockKey := s.advisoryKey("claim", queue)
-	rows, err := s.pool.Query(ctx, query, lockKey, queue, maxConcurrency, workerID, leaseDuration)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("begin limited queue claim: %w", err)
+	}
+	defer tx.Rollback(context.Background())
+	// try for lock first
+	lockKey := s.advisoryKey("claim", queue)
+	var acquired bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, lockKey).Scan(&acquired); err != nil {
+		return nil, "", fmt.Errorf("try claim lock for queue %q: %w", queue, err)
+	}
+	if !acquired {
+		return nil, "lock_busy", nil
+	}
+	// here count the concurrency thing in the same transaction
+	rows, err := tx.Query(ctx, query, queue, maxConcurrency, workerID, leaseDuration)
+	if err != nil {
+		return nil, "", fmt.Errorf("claim from limited queue %q: %w", queue, err)
 	}
 	result, err := pgx.CollectExactlyOneRow(rows, pgx.RowToAddrOfStructByName[ClaimResult])
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("read claim result for queue %q: %w", queue, err)
 	}
 	if result.Outcome != "claimed" {
 		return nil, result.Outcome, nil
@@ -437,6 +440,9 @@ func (s *Store) claimFromLimitedQueue(ctx context.Context, queue, workerID strin
 	job, err := result.ToJob()
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid claim result: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, "", fmt.Errorf("commit claim from queue %q: %w", queue, err)
 	}
 	return job, result.Outcome, nil
 }
@@ -462,10 +468,13 @@ func (s *Store) ReapExpiredLeases(ctx context.Context) (int64, error) {
 	query := `
 	WITH reclaimed AS (
 		UPDATE jobs
-		SET status = 'pending',
 			lease_owner = NULL,
 			lease_until = NULL,
 			updated_at = now()
+		CASE
+			WHEN attempts>= max_attempts THEN 'dead'
+			ELSE 'pending'
+		END AS status
 		WHERE status = 'running'
 		AND lease_until < now()
 		RETURNING queue

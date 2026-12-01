@@ -159,7 +159,6 @@ func (w *Worker) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		// when there is a slot ,claim a job
 		job, err := w.client.Claim(ctx, w.config.Queues, w.ID(), int(w.config.LeaseDuration.Seconds()))
 		if err != nil {
 			<-slots
@@ -169,19 +168,12 @@ func (w *Worker) Run(ctx context.Context) error {
 				}
 				continue
 			}
-			// if the error is something else
-			// decide if the whether the error is transient
-			// claim errors, retry ,backoff or stop run
-			// this is workers responsibility - it should wait for sometime and retry claiming jobs in order to not put pressure on our queue
 			return err
 		}
 		wg.Add(1)
 		go func(job *Job) {
 			defer wg.Done()
-			// release slot
 			defer func() { <-slots }()
-			// this is server's responsibility and it should just let our server know
-			// this failed so that it can calcualte offset ,jitter and reschedule the job if attemps are still there and the failure is transient
 			err := w.execute(ctx, job)
 			if err != nil {
 				w.config.Logger.Error().Err(err).

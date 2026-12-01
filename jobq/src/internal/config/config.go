@@ -15,8 +15,8 @@ type DBConfig struct {
 }
 
 type QueuePolicy struct {
-	MaxConcurrency int //max active leases, 0 = unlimited
-	MaxDepth       int // max pending jobs before 429 -> 0= unlim
+	MaxConcurrency int `json:"max_concurrency"`
+	MaxDepth       int `json:"max_depth"`
 }
 
 type Config struct {

@@ -163,3 +163,54 @@ For job duration, define what you mean. If it means execution time per attempt, 
 For queue wait, observe on successful claim. Choose whether it means time since submission (created_at) or time since the job became runnable (run_at). The latter excludes intentional scheduling delay.
 
 A metric by queue and job type is useful for successful claims: it shows which workloads workers are processing. Give it a separate name, such as jobq_jobs_claimed_total{queue,job_type}. Keep jobq_claims_total{queue,result} for per-queue claim attempts, including empty results. A multi-queue request may attempt several queues, so define whether that counter counts per queue attempt or per API request.
+
+# diagnosis: profiling, optimization
+
+## profiling
+
+1. a go program can be profiled - and it can be profiled with diff profiles
+2. cpu profile
+3. live heap memory profile)
+4. total memory allocations (in both stack and heap)
+5. active goroutines, and stack traces (how do stack traces look in profiliing and how can we profile, what can we idenitfy)
+6. what else?
+
+we can also in the process, measure the garbage collector activities (as part of memory profiler)
+
+each profile should be calculated individually so as to not have one profile interfering with antoher profile
+
+after profiling and identifying the hotspots or bottlenecks, we can start optimizing one by one and run our profiles again to verify
+
+tool: go tool pprof
+
+### how
+
+1. code level changes with pprof.StartCPUProfile, pprof.WriteHeapProfile (from runtime package)
+2. or direclty using go tool pprof with tags
+
+also clarify on how runtime package comes into picture how does it come int o tandom with using the go tool pprof cli
+
+# Queue claim starvation - happens with the current way we support job claim from mulitple queue
+
+1. if we have say a worker configured to pick from q1,q2,q3,q4 - and q1 has a lot of pending jobs, that worker will always get pending jobs from q1 until the set concurrency limit is hit or all the pending jobs are exhasuted from q1 - which starves the remaining queues which the worker expects to pick jobs from
+
+## how to solve this
+
+initial thoughts:
+
+1. after filtering out the invalid queues in our claim job reuqest (already hit the concurrency limit , have no pending jobs)
+2. -- no idea on how to solve this
+
+### ai resp
+
+1. Yes, that’s real starvation in the current claim policy. ClaimPendingJob treats the queue slice as an ordered fallback list: it returns a job from the first queue with work, so a continuously nonempty first queue can starve the rest.
+
+I’d define Queues as an allowlist, not a priority order, and make the server choose fairly:
+
+1. Sort or normalize the requested queues so caller-supplied order doesn’t affect selection.
+2. Keep a shared round-robin cursor in the store.
+3. On each claim, start checking at the next queue in the rotation. Keep skipping queues that are empty or at their concurrency limit, as the code does now.
+
+That keeps the existing per-queue claim and concurrency checks, adds no database round trip, and gives every eligible queue a turn. I would not select the queue with the fewest pending jobs: that can just starve the busiest queue instead.
+
+A store-local cursor is fair within one server process. If you need a strict fairness guarantee across multiple server replicas, the cursor must be coordinated through Postgres; that adds shared database work and contention. I’d start with store-level round-robin, then test claims across several nonempty queues while one queue keeps receiving new jobs. If queue order should sometimes express priority, make that a separate, explicit policy.
