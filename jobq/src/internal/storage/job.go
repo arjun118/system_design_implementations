@@ -468,42 +468,59 @@ func (s *Store) ReapExpiredLeases(ctx context.Context) (int64, error) {
 	query := `
 	WITH reclaimed AS (
 		UPDATE jobs
+		SET status= CASE
+			WHEN attempts>= max_attempts THEN 'dead'
+			ELSE 'pending'
+			END,
 			lease_owner = NULL,
 			lease_until = NULL,
 			updated_at = now()
-		CASE
-			WHEN attempts>= max_attempts THEN 'dead'
-			ELSE 'pending'
-		END AS status
 		WHERE status = 'running'
 		AND lease_until < now()
-		RETURNING queue
+		RETURNING queue, status, job_type;
 	)
 	SELECT queue, COUNT(*) as reclaimed_count
 	FROM reclaimed
-	GROUP BY queue;
+	GROUP BY queue, status;
 	`
 	rows, err := s.pool.Query(ctx, query)
 	if err != nil {
 		return 0, fmt.Errorf("failed to reap expired leases, %w", err)
 	}
 	// queue and reclaimed jobs count
-	reclaimedJobs := make(map[string]int64)
+	type reapGroup struct {
+		queue   string
+		status  string
+		jobType string
+	}
+	reaped := make(map[reapGroup]int64)
 	for rows.Next() {
-		var queue string
-		var jobsReclaimed int64
-		if err := rows.Scan(&queue, &jobsReclaimed); err != nil {
+		var group reapGroup
+		var count int64
+		if err := rows.Scan(&group.queue, &group.status, &count); err != nil {
 			return 0, fmt.Errorf("scan reclaimed lease count: %w", err)
 		}
-		reclaimedJobs[queue] = jobsReclaimed
+		reaped[group] += count
 	}
 	if err := rows.Err(); err != nil {
 		return 0, fmt.Errorf("read reclaimed lease counts: %w", err)
 	}
 	var total int64
-	for queue, count := range reclaimedJobs {
-		s.metrics.LeaseReclaimsTotal.WithLabelValues(queue).Add(float64(count))
-		total += count
+	for group, count := range reaped {
+		switch group.status {
+		case "pending":
+			s.metrics.LeaseReclaimsTotal.
+				WithLabelValues(group.queue).
+				Add(float64(count))
+			total += count
+		case "dead":
+			s.metrics.JobsFailedTotal.
+				WithLabelValues(group.queue, group.jobType).
+				Add(float64(count))
+			s.metrics.JobsDeadLetteredTotal.
+				WithLabelValues(group.queue, group.jobType).
+				Add(float64(count))
+		}
 	}
 	return total, nil
 }
